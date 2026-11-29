@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Car Karaoke HUD</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,Arial,sans-serif;overflow:hidden}
+#start{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:16px;padding:20px;text-align:center}
+button{font-size:18px;padding:14px 22px;border-radius:10px;border:0;background:#1db954;color:#000;font-weight:700;min-height:48px}
+#hud{display:none;height:100%;flex-direction:column;justify-content:center;align-items:center;padding:4vh 4vw;text-align:center}
+#stage{transform-origin:center}
+.flip #stage{transform:scaleY(-1)}
+#cur{font-weight:800;line-height:1.15;color:#fff;text-shadow:0 0 12px rgba(255,255,255,.4)}
+#next{margin-top:2vh;opacity:.45;font-weight:600}
+#info{position:fixed;top:8px;left:10px;font-size:13px;opacity:.5}
+#bar{position:fixed;bottom:0;left:0;right:0;display:flex;gap:8px;padding:8px;justify-content:center;flex-wrap:wrap;transition:opacity .3s}
+#bar button{font-size:14px;padding:8px 12px;min-height:40px;background:#222;color:#fff}
+#bar.hide{opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="start">
+  <h2>Car Karaoke HUD</h2>
+  <p>Log in with Spotify, then play any song.</p>
+  <button id="login">Connect Spotify</button>
+  <p id="msg" style="opacity:.6"></p>
+</div>
+<div id="hud">
+  <div id="info"></div>
+  <div id="stage"><div id="cur">Waiting for a song...</div><div id="next"></div></div>
+  <div id="bar">
+    <button id="flipBtn">Mirror</button>
+    <button id="bigger">A+</button>
+    <button id="smaller">A-</button>
+    <button id="dim">Dim</button>
+    <button id="nextOn">Next line</button>
+    <button id="early">Sync -0.5s</button>
+    <button id="late">Sync +0.5s</button>
+    <button id="fs">Fullscreen</button>
+  </div>
+</div>
+<script>
+{
+const CLIENT_ID='6b4196c9aedb4127ad2eaa4c9d34de04';
+const REDIRECT=location.origin+location.pathname;
+const SCOPES='user-read-currently-playing user-read-playback-state';
+const $=id=>document.getElementById(id);
+const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}},del:k=>{try{localStorage.removeItem(k)}catch(e){}}};
+
+const rand=n=>{const a=new Uint8Array(n);crypto.getRandomValues(a);return Array.from(a,b=>('0'+(b%36).toString(36)).slice(-1)).join('')};
+async function challenge(v){const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v));return btoa(String.fromCharCode(...new Uint8Array(d))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
+
+async function login(){
+  const v=rand(64);store.set('pkce',v);
+  const p=new URLSearchParams({client_id:CLIENT_ID,response_type:'code',redirect_uri:REDIRECT,scope:SCOPES,code_challenge_method:'S256',code_challenge:await challenge(v)});
+  location.href='https://accounts.spotify.com/authorize?'+p;
+}
+async function tokenReq(body){
+  const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(body)});
+  const j=await r.json();if(!j.access_token)throw new Error(j.error_description||'Login failed');
+  store.set('at',j.access_token);store.set('exp',Date.now()+j.expires_in*1000-60000);
+  if(j.refresh_token)store.set('rt',j.refresh_token);return j.access_token;
+}
+async function token(){
+  if(store.get('at')&&Date.now()<+store.get('exp'))return store.get('at');
+  if(store.get('rt'))return tokenReq({grant_type:'refresh_token',refresh_token:store.get('rt'),client_id:CLIENT_ID});
+  return null;
+}
+
+let lines=[],trackId=null,progress=0,stamp=0,playing=false,offset=0,showNext=true,size=+(store.get('size')||8);
+function applySize(){$('cur').style.fontSize=size+'vw';$('next').style.fontSize=(size*0.55)+'vw';store.set('size',size)}
+
+function parseLRC(t){
+  const out=[];
+  for(const row of t.split('\n')){
+    const tags=[...row.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+    const text=row.replace(/\[[^\]]*\]/g,'').trim();
+    for(const m of tags)out.push({t:(+m[1]*60+ +m[2])*1000,text:text||'♪'});
+  }
+  return out.sort((a,b)=>a.t-b.t);
+}
+async function loadLyrics(item){
+  lines=[];$('cur').textContent='Finding lyrics...';$('next').textContent='';
+  const artist=item.artists.map(a=>a.name)[0],track=item.name,dur=Math.round(item.duration_ms/1000);
+  try{
+    let r=await fetch('https://lrclib.net/api/get?'+new URLSearchParams({artist_name:artist,track_name:track,album_name:item.album.name,duration:dur}));
+    let j=r.ok?await r.json():null;
+    if(!j||!j.syncedLyrics){
+      r=await fetch('https://lrclib.net/api/search?'+new URLSearchParams({track_name:track,artist_name:artist}));
+      const list=r.ok?await r.json():[];
+      j=list.find(x=>x.syncedLyrics&&Math.abs(x.duration-dur)<4)||list.find(x=>x.syncedLyrics);
+    }
+    if(j&&j.syncedLyrics){lines=parseLRC(j.syncedLyrics);return}
+    $('cur').textContent='No synced lyrics for this song';
+  }catch(e){$('cur').textContent='Lyrics service not reachable'}
+}
+
+async function poll(){
+  try{
+    const at=await token();if(!at){showStart();return}
+    const r=await fetch('https://api.spotify.com/v1/me/player/currently-playing',{headers:{Authorization:'Bearer '+at}});
+    if(r.status===204){playing=false;$('info').textContent='Nothing playing';return}
+    if(r.status===401){store.del('at');return}
+    const j=await r.json();if(!j.item)return;
+    playing=j.is_playing;progress=j.progress_ms;stamp=Date.now();
+    $('info').textContent=j.item.name+' · '+j.item.artists.map(a=>a.name).join(', ');
+    if(j.item.id!==trackId){trackId=j.item.id;offset=0;await loadLyrics(j.item)}
+  }catch(e){$('info').textContent='Connection issue, retrying'}
+}
+
+let lastIdx=-2;
+function render(){
+  if(lines.length){
+    const now=progress+(playing?Date.now()-stamp:0)+offset;
+    let i=-1;for(let k=0;k<lines.length;k++){if(lines[k].t<=now)i=k;else break}
+    if(i!==lastIdx){lastIdx=i;$('cur').textContent=i<0?'♪':lines[i].text;$('next').textContent=showNext&&lines[i+1]?lines[i+1].text:''}
+  }
+  requestAnimationFrame(render);
+}
+
+let wake=null;async function keepAwake(){try{wake=await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')keepAwake()});
+
+function showStart(){$('start').style.display='flex';$('hud').style.display='none'}
+function showHud(){
+  $('start').style.display='none';$('hud').style.display='flex';
+  if(store.get('flip')==='1')document.body.classList.add('flip');
+  applySize();keepAwake();poll();setInterval(poll,1500);render();
+}
+
+let hideT;function wakeBar(){$('bar').classList.remove('hide');clearTimeout(hideT);hideT=setTimeout(()=>$('bar').classList.add('hide'),4000)}
+document.addEventListener('pointerdown',wakeBar);
+
+$('login').onclick=login;
+$('flipBtn').onclick=()=>{document.body.classList.toggle('flip');store.set('flip',document.body.classList.contains('flip')?'1':'0')};
+$('bigger').onclick=()=>{size=Math.min(16,size+1);applySize()};
+$('smaller').onclick=()=>{size=Math.max(3,size-1);applySize()};
+$('dim').onclick=()=>{const c=$('cur');c.style.opacity=c.style.opacity==='0.5'?'1':'0.5'};
+$('nextOn').onclick=()=>{showNext=!showNext;lastIdx=-2};
+$('early').onclick=()=>{offset-=500;lastIdx=-2};
+$('late').onclick=()=>{offset+=500;lastIdx=-2};
+$('fs').onclick=()=>{try{document.documentElement.requestFullscreen()}catch(e){}};
+
+(async()=>{
+  const code=new URLSearchParams(location.search).get('code');
+  if(code){
+    try{await tokenReq({grant_type:'authorization_code',code,redirect_uri:REDIRECT,client_id:CLIENT_ID,code_verifier:store.get('pkce')});history.replaceState({},'',REDIRECT)}
+    catch(e){$('msg').textContent=e.message;return}
+  }
+  if(await token().catch(()=>null)){showHud();wakeBar()}else showStart();
+})();
+}
+</script>
+</body>
+</html>
